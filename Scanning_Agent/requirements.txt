@@ -1,0 +1,10 @@
+# Scanning Agent - Python dependencies
+# The agent itself only needs an HTTP client + env loading.
+# The actual scanners (sqlmap, dalfox, fuxploider) are external programs
+# installed separately - see README.md.
+
+requests>=2.31.0
+python-dotenv>=1.0.0
+# Headless-browser XSS probe (run_xss_probe). After installing, also run:
+#   playwright install chromium
+playwright>=1.40.0

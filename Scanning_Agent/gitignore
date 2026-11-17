@@ -1,0 +1,19 @@
+# Secrets - NEVER commit (holds your Groq API key)
+.env
+
+# Virtual environment (recreate with: python3 -m venv .venv && pip install -r requirements.txt)
+.venv/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Scan output and logs (regenerated every run)
+output/agent_log.txt
+output/agent_log.jsonl
+output/findings.json
+output/raw/
+
+# OS / editor noise
+.DS_Store
+*.swp
