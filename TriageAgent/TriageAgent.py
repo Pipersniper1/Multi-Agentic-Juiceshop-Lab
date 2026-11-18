@@ -600,10 +600,12 @@ def llm_review(reviewer: Reviewer, findings: list, log: AgentLog, client=None, p
             return False
         try:
             if provider == "groq":
-                import groq
+                import importlib
+                groq = importlib.import_module("groq")
                 client = groq.Groq()
             else:
-                import anthropic
+                import importlib
+                anthropic = importlib.import_module("anthropic")
                 client = anthropic.Anthropic()
         except ImportError:
             log.write("llm_unavailable", reason=f"{provider} package not installed (pip install {provider})")
