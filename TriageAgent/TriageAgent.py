@@ -2,7 +2,8 @@
 """
 Triage Agent for the Track A pipeline (OWASP Juice Shop, local instance only).
 
-Input : raw output from sqlmap, Dalfox, fuxploider (or a normalized JSON file)
+Input : the Scanning Agent's findings.json (--scan), or raw output from sqlmap, Dalfox,
+        fuxploider, or a normalized JSON list
 Output: triaged_findings.json  -> de-duplicated, CWE/OWASP-mapped, ranked findings
         verification_requests.json -> findings the triage agent wants the Scanning Agent to re-check
         agent_log.jsonl        -> every decision and tool call (for demo + report)
@@ -16,6 +17,7 @@ Two layers:
      pipeline still runs (the log records which mode produced each decision).
 
 Usage:
+  python triage_agent.py --scan ../scanning_agent/output/findings.json --out out/
   python triage_agent.py --sqlmap sqlmap.log http://localhost:3000/rest/products/search \
                          --dalfox dalfox.json \
                          --fuxploider fux.log http://localhost:3000/file-upload \
@@ -30,9 +32,39 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field, asdict
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 
-MODEL = os.environ.get("TRIAGE_MODEL", "claude-sonnet-5-5")
+try:  # share the Scanning Agent's .env convention (GROQ_API_KEY, GROQ_MODEL, LLM_PROVIDER)
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+DEFAULT_MODELS = {"groq": "llama-3.3-70b-versatile", "anthropic": "claude-sonnet-5-5"}
+
+
+def pick_provider():
+    """TRIAGE_PROVIDER (or the scanner's LLM_PROVIDER) = groq|anthropic wins; otherwise whichever
+    API key is set (Groq first)."""
+    p = (os.environ.get("TRIAGE_PROVIDER") or os.environ.get("LLM_PROVIDER") or "").lower()
+    if p in DEFAULT_MODELS:
+        return p
+    if os.environ.get("GROQ_API_KEY"):
+        return "groq"
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return "anthropic"
+    return None
+
+
+def llm_model(provider):
+    """TRIAGE_MODEL wins, then GROQ_MODEL (shared with the scanner's .env), then the provider default."""
+    if os.environ.get("TRIAGE_MODEL"):
+        return os.environ["TRIAGE_MODEL"]
+    if provider == "groq" and os.environ.get("GROQ_MODEL"):
+        return os.environ["GROQ_MODEL"]
+    return DEFAULT_MODELS.get(provider or "", "")
+
+
 MAX_AGENT_TURNS = 12
 MAX_LLM_ADJUST = 2.0  # LLM may move a score at most +/- this much
 
@@ -67,6 +99,9 @@ CLASS_META = {
                "owasp": "A03:2021 - Injection", "base": 6.0},
     "upload": {"name": "Unrestricted File Upload", "cwe": "CWE-434", "cwe_name": "Unrestricted Upload of File with Dangerous Type",
                "owasp": "A04:2021 - Insecure Design", "base": 7.0},
+    # reported by the Scanning Agent's upload probe (XML upload that discloses local files)
+    "xxe":    {"name": "XML External Entity (XXE)", "cwe": "CWE-611", "cwe_name": "Improper Restriction of XML External Entity Reference",
+               "owasp": "A05:2021 - Security Misconfiguration", "base": 8.0},
 }
 
 
@@ -74,7 +109,7 @@ CLASS_META = {
 class Finding:
     id: str
     tool: str
-    vuln_class: str                 # sqli | xss | upload
+    vuln_class: str                 # sqli | xss | upload | xxe
     url: str
     method: str = "GET"
     parameter: str = ""
@@ -86,6 +121,8 @@ class Finding:
     requires_auth: bool = False
     code_exec: bool = False         # upload only: uploaded file executed
     dbms: str = ""
+    scanner_id: str = ""            # the Scanning Agent's own id (e.g. F001), for traceability
+    raw_output: str = ""            # path to the scanner's full raw log, if it gave one
     # filled during triage
     sources: list = field(default_factory=list)
     duplicate_count: int = 1
@@ -190,9 +227,133 @@ def parse_fuxploider(text: str, url: str) -> list:
     )]
 
 
+# --------------------------------------------------------------------------- #
+# Scanning Agent adapter: findings.json -> Finding
+#
+# The scanner records {id, vuln_class, tool, endpoint, parameter, confidence, evidence,
+# raw_output, subtype, ...} with vuln_class in sqli|xss|file_upload and confidence in
+# confirmed|suspected. Triage does NOT trust those labels blindly; it re-derives strength
+# from the evidence (Dalfox [V]/[R]/[G] markers, sqlmap's own injection blocks, fuxploider's
+# "Upload of ... successful" lines) and from the scanner's raw logs when they are readable.
+# --------------------------------------------------------------------------- #
+CLASS_ALIASES = {"file_upload": "upload", "file-upload": "upload", "fileupload": "upload"}
+DALFOX_LEVELS = {"V": 0.95, "R": 0.5, "G": 0.3}   # verified / reflected only / grep only
+
+
+def _resolve_raw(raw_path, base_dirs):
+    """The scanner stores raw_output relative to its own folder; try a few likely bases."""
+    if not raw_path:
+        return None
+    for b in ([""] if os.path.isabs(raw_path) else base_dirs):
+        p = raw_path if not b else os.path.join(b, raw_path)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _first_query_param(url: str) -> str:
+    p = urlparse(url)
+    q = p.query or (p.fragment.split("?", 1)[1] if "?" in p.fragment else "")
+    return q.split("&")[0].split("=")[0] if q else ""
+
+
+def scan_item_to_finding(it: dict, base_dirs: list):
+    """Convert one scanning-agent finding. Returns None if the vulnerability class is unknown."""
+    raw_cls = str(it.get("vuln_class") or "").lower()
+    vc = CLASS_ALIASES.get(raw_cls, raw_cls)
+    subtype = str(it.get("subtype") or "").lower()
+    if vc == "upload" and subtype == "xxe":
+        vc = "xxe"                                   # different weakness: CWE-611, not CWE-434
+    if vc not in CLASS_META:
+        return None
+    tool = str(it.get("tool") or "unknown").lower()
+    url = str(it.get("endpoint") or "")
+    param = str(it.get("parameter") or "")
+    confirmed = str(it.get("confidence") or "confirmed").lower() != "suspected"
+    evidence = str(it.get("evidence") or "")
+
+    raw_file = _resolve_raw(it.get("raw_output"), base_dirs)
+    raw_text = ""
+    if raw_file:
+        with open(raw_file, errors="replace") as fh:
+            raw_text = fh.read(300000)
+
+    f = Finding(id="", tool=tool, vuln_class=vc, url=url,
+                method="POST" if vc in ("upload", "xxe") else "GET",
+                parameter=param, technique=subtype, evidence=evidence[:300],
+                confidence=0.9 if confirmed else 0.5, verified=confirmed,
+                scanner_id=str(it.get("id") or ""), raw_output=str(it.get("raw_output") or ""))
+    cmd = re.search(r"^CMD:.*$", raw_text, re.M)     # the scanner logs the exact command it ran
+    if cmd and "--data" in cmd.group(0):
+        f.method = "POST"
+
+    if tool == "sqlmap":
+        mine = parse_sqlmap(raw_text, url) if raw_text else []
+        exact = [m for m in mine if m.parameter == param]
+        sel = exact or mine
+        if sel:                                      # sqlmap printed a concrete injection proof
+            if not exact:
+                f.parameter = sel[0].parameter       # e.g. scanner recorded "JSON" instead of "email"
+            f.technique = " + ".join(dict.fromkeys(m.technique for m in sel))
+            f.payload, f.dbms, f.method = sel[0].payload, sel[0].dbms, sel[0].method
+            f.confidence, f.verified = 0.9, True
+        else:
+            kinds = re.findall(r"boolean-based blind|time-based blind|error-based|union query|stacked queries",
+                               evidence, re.I)
+            f.technique = " + ".join(dict.fromkeys(k.lower() for k in kinds)) or "sqli"
+            m = re.search(r"back-end DBMS:\s*(.+)", evidence)
+            f.dbms = m.group(1).strip() if m else ""
+    elif tool == "dalfox":
+        m = re.search(r"\[(V|R|G)\]", evidence)
+        if m:                                        # [R]/[G] are NOT proof of execution
+            f.confidence, f.verified = DALFOX_LEVELS[m.group(1)], m.group(1) == "V"
+        f.technique = "stored" if re.search(r"stored", evidence, re.I) else "reflected"
+        u = re.search(r"https?://\S+", evidence)
+        f.payload = u.group(0) if u else ""
+    elif tool == "fuxploider":
+        mine = parse_fuxploider(raw_text, url) if raw_text else []
+        if mine:
+            m = mine[0]
+            f.technique, f.payload, f.evidence = m.technique, m.payload, m.evidence
+            f.confidence, f.verified, f.code_exec = m.confidence, True, m.code_exec
+        else:                                        # scanner only saw "valid extension": weak signal
+            f.technique, f.confidence, f.verified = "extension-allowed", 0.5, False
+    elif tool == "upload_probe":
+        f.technique = "xxe" if vc == "xxe" else (subtype or "type-bypass")
+        f.payload = "XML external entity file:///etc/passwd" if vc == "xxe" else ""
+    elif tool == "xss_probe":                        # real browser executed the payload
+        f.technique, f.confidence, f.verified = "dom", 0.95, True
+        f.payload = unquote(urlparse(url).fragment.split("=", 1)[-1])
+
+    f.technique = f.technique or subtype or vc
+    f.parameter = f.parameter or _first_query_param(url) or ("file" if vc in ("upload", "xxe") else "")
+    f.id = _fid(tool, endpoint_key(url), f.parameter, vc)
+    return f
+
+
+def load_scan(path: str):
+    """Load the Scanning Agent's findings.json. Returns (findings, scan_metadata, skipped_ids)."""
+    with open(path) as fh:
+        data = json.load(fh)
+    items = data["findings"] if isinstance(data, dict) else data
+    meta = data.get("scan_metadata", {}) if isinstance(data, dict) else {}
+    here = os.path.dirname(os.path.abspath(path))
+    bases = [os.getcwd(), here, os.path.dirname(here)]
+    out, skipped = [], []
+    for it in items:
+        f = scan_item_to_finding(it, bases)
+        if f:
+            out.append(f)
+        else:
+            skipped.append(it.get("id") or it.get("vuln_class"))
+    return out, meta, skipped
+
+
 def load_normalized(path: str) -> list:
     with open(path) as f:
         raw = json.load(f)
+    if isinstance(raw, dict) and "findings" in raw:   # scanning-agent format passed to the wrong flag
+        return load_scan(path)[0]
     allowed = Finding.__dataclass_fields__.keys()
     out = []
     for r in raw:
@@ -251,8 +412,10 @@ def map_and_score(f: Finding) -> Finding:
         if f.dbms:
             s += 0.5
     elif f.vuln_class == "xss":
-        if t == "stored":
+        if "stored" in t:
             s += 1.5
+        elif "dom" in t:                      # executed in a real browser (headless probe)
+            s += 1.0
         if f.verified:
             s += 0.5
         else:
@@ -260,6 +423,9 @@ def map_and_score(f: Finding) -> Finding:
     elif f.vuln_class == "upload":
         if f.code_exec:
             s += 2.0
+    elif f.vuln_class == "xxe":
+        if f.verified:                        # local file contents came back in the response
+            s += 0.5
     if f.requires_auth:
         s -= 1.0
     if f.duplicate_count > 1 and len(f.sources) > 1:
@@ -297,7 +463,7 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"id": {"type": "string"}, "reason": {"type": "string"}}, "required": ["id", "reason"]}},
     {"name": "request_verification",
      "description": "Ask the Scanning Agent to re-test this finding with a specific tool/approach. Use for unconfirmed or low-confidence findings.",
-     "input_schema": {"type": "object", "properties": {"id": {"type": "string"}, "tool": {"type": "string", "enum": ["sqlmap", "dalfox", "fuxploider"]},
+     "input_schema": {"type": "object", "properties": {"id": {"type": "string"}, "tool": {"type": "string", "enum": ["sqlmap", "dalfox", "fuxploider", "xss_probe", "upload_probe"]},
                                                        "instructions": {"type": "string"}}, "required": ["id", "tool", "instructions"]}},
     {"name": "finish",
      "description": "Call when the review is complete.",
@@ -305,7 +471,11 @@ TOOLS = [
 ]
 
 SYSTEM = """You are the Triage Agent in a secure-code-review pipeline testing a LOCAL OWASP Juice Shop instance.
-You receive de-duplicated, CWE-mapped, baseline-scored findings from sqlmap, Dalfox and fuxploider.
+You receive de-duplicated, CWE-mapped, baseline-scored findings from the Scanning Agent's tools:
+sqlmap (SQLi), dalfox (XSS; its [V] = verified, [R] = reflected only, [G] = grep only), fuxploider and
+upload_probe (file upload / XXE), and xss_probe (headless-browser DOM XSS; executing payload = strong proof).
+For request_verification, pick the tool that would actually settle the doubt: xss_probe for unconfirmed XSS,
+upload_probe for unconfirmed uploads, sqlmap for SQLi.
 Your job is to sanity-check the ranking: look at evidence and decide what to do with each finding.
 - If evidence is weak or heuristic-only (unverified, low confidence), request_verification with a specific tool and instruction.
 - If the evidence shows a tool misread the response, mark_false_positive with the reason.
@@ -369,23 +539,82 @@ def summarize_for_llm(findings: list) -> str:
     return json.dumps(rows, indent=1)
 
 
-def llm_review(reviewer: Reviewer, findings: list, log: AgentLog, client=None) -> bool:
-    """Returns True if the LLM review ran; False if unavailable (caller falls back).
-    `client` can be injected for testing."""
+GROQ_TOOLS = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                               "parameters": t["input_schema"]}} for t in TOOLS]
+
+
+def safe_call(reviewer: Reviewer, name: str, args: dict) -> str:
+    """Models sometimes send incomplete arguments; report that back instead of crashing."""
+    try:
+        return reviewer.call(name, args, "llm")
+    except (KeyError, TypeError, ValueError) as e:
+        reviewer.log.write("tool_error", tool=name, args=args, error=f"{type(e).__name__}: {e}")
+        return json.dumps({"error": f"bad arguments for {name}: {e}"})
+
+
+def _review_groq(client, model: str, reviewer: Reviewer, findings: list, log: AgentLog) -> bool:
+    """Groq (OpenAI-compatible) tool-calling loop."""
+    messages = [{"role": "system", "content": SYSTEM},
+                {"role": "user", "content": "Baseline-ranked findings:\n" + summarize_for_llm(findings)}]
+    for turn in range(MAX_AGENT_TURNS):
+        try:
+            resp = client.chat.completions.create(model=model, messages=messages, tools=GROQ_TOOLS,
+                                                  tool_choice="auto", max_tokens=2000)
+        except Exception as e:
+            log.write("llm_error", turn=turn, error=f"{type(e).__name__}: {e}"[:300])
+            return turn > 0
+        msg = resp.choices[0].message
+        calls = msg.tool_calls or []
+        entry = {"role": "assistant", "content": msg.content or ""}
+        if calls:
+            entry["tool_calls"] = [{"id": c.id, "type": "function",
+                                    "function": {"name": c.function.name, "arguments": c.function.arguments}} for c in calls]
+        messages.append(entry)
+        if (msg.content or "").strip():
+            log.write("reasoning", mode="llm", turn=turn, text=msg.content.strip()[:1000])
+        if not calls:
+            break
+        for c in calls:
+            try:
+                args = json.loads(c.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            messages.append({"role": "tool", "tool_call_id": c.id, "content": safe_call(reviewer, c.function.name, args)})
+        if reviewer.done:
+            break
+    return True
+
+
+def llm_review(reviewer: Reviewer, findings: list, log: AgentLog, client=None, provider: str = None) -> bool:
+    """Returns True if the LLM review ran; False if unavailable (caller falls back to rules).
+    `client` (and `provider`) can be injected for testing."""
+    provider = provider or ("anthropic" if client else pick_provider())
+    if provider is None:
+        log.write("llm_unavailable", reason="neither GROQ_API_KEY nor ANTHROPIC_API_KEY is set")
+        return False
+    model = llm_model(provider)
     if client is None:
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            log.write("llm_unavailable", reason="ANTHROPIC_API_KEY not set")
+        key = "GROQ_API_KEY" if provider == "groq" else "ANTHROPIC_API_KEY"
+        if not os.environ.get(key):
+            log.write("llm_unavailable", reason=f"{key} not set")
             return False
         try:
-            import anthropic
+            if provider == "groq":
+                import groq
+                client = groq.Groq()
+            else:
+                import anthropic
+                client = anthropic.Anthropic()
         except ImportError:
-            log.write("llm_unavailable", reason="anthropic package not installed")
+            log.write("llm_unavailable", reason=f"{provider} package not installed (pip install {provider})")
             return False
-    client = client or anthropic.Anthropic()
+    log.write("llm_selected", provider=provider, model=model)
+    if provider == "groq":
+        return _review_groq(client, model, reviewer, findings, log)
     messages = [{"role": "user", "content": "Baseline-ranked findings:\n" + summarize_for_llm(findings)}]
     for turn in range(MAX_AGENT_TURNS):
         try:
-            resp = client.messages.create(model=MODEL, max_tokens=2000, system=SYSTEM, tools=TOOLS, messages=messages)
+            resp = client.messages.create(model=model, max_tokens=2000, system=SYSTEM, tools=TOOLS, messages=messages)
         except Exception as e:  # network/auth/rate-limit: never crash the pipeline
             log.write("llm_error", turn=turn, error=f"{type(e).__name__}: {e}"[:300])
             return turn > 0  # keep decisions already made; on turn 0 let the caller fall back to rules
@@ -396,7 +625,7 @@ def llm_review(reviewer: Reviewer, findings: list, log: AgentLog, client=None) -
         calls = [b for b in resp.content if b.type == "tool_use"]
         if not calls:
             break
-        results = [{"type": "tool_result", "tool_use_id": c.id, "content": reviewer.call(c.name, c.input, "llm")} for c in calls]
+        results = [{"type": "tool_result", "tool_use_id": c.id, "content": safe_call(reviewer, c.name, dict(c.input))} for c in calls]
         messages.append({"role": "user", "content": results})
         if reviewer.done:
             break
@@ -410,14 +639,14 @@ def rule_review(reviewer: Reviewer, findings: list):
             if f.confidence < 0.4:
                 reviewer.call("mark_false_positive", {"id": f.id, "reason": "grep-only match, no verified execution, confidence < 0.4"}, "rules")
             else:
-                reviewer.call("request_verification", {"id": f.id, "tool": "dalfox",
-                              "instructions": "Re-run with --use-headless to confirm script execution in a browser context."}, "rules")
+                reviewer.call("request_verification", {"id": f.id, "tool": "xss_probe",
+                              "instructions": "Reflected only, no proof of execution: load the page in a headless browser and confirm a payload runs."}, "rules")
         elif f.vuln_class == "sqli" and "time" in f.technique and len(f.sources) == 1:
             reviewer.call("request_verification", {"id": f.id, "tool": "sqlmap",
                           "instructions": "Time-based only: repeat with --technique=BEU and --time-sec=8 to rule out network jitter."}, "rules")
         elif f.vuln_class == "upload" and not f.code_exec and f.confidence < 0.8:
-            reviewer.call("request_verification", {"id": f.id, "tool": "fuxploider",
-                          "instructions": "Extension accepted but execution not shown; fetch uploaded file path and confirm served content-type."}, "rules")
+            reviewer.call("request_verification", {"id": f.id, "tool": "upload_probe",
+                          "instructions": "Extension looked allowed but no upload was shown succeeding: POST a disallowed file type directly and confirm the server accepts it."}, "rules")
     reviewer.call("finish", {"summary": "rule-based review complete"}, "rules")
 
 
@@ -468,9 +697,11 @@ def write_markdown(result: dict, path: str):
 
 
 def triage(raw_findings: list, out_dir: str = "out", use_llm: bool = True,
-           verification_results: list = None, client=None, log: AgentLog = None) -> dict:
+           verification_results: list = None, client=None, log: AgentLog = None, provider: str = None) -> dict:
     log = log.child("triage") if log else AgentLog(os.path.join(out_dir, "agent_log.jsonl"))
-    log.write("start", raw_count=len(raw_findings), model=MODEL if use_llm else None)
+    provider = provider or ("anthropic" if client else pick_provider())
+    log.write("start", raw_count=len(raw_findings), provider=provider if use_llm else None,
+              model=llm_model(provider) if use_llm and provider else None)
 
     findings = dedupe(raw_findings, log)
     if verification_results:
@@ -482,7 +713,7 @@ def triage(raw_findings: list, out_dir: str = "out", use_llm: bool = True,
 
     live = [f for f in findings if f.status != "false_positive"]  # don't re-review settled false positives
     reviewer = Reviewer(live, log)
-    ran_llm = use_llm and llm_review(reviewer, live, log, client=client)
+    ran_llm = use_llm and llm_review(reviewer, live, log, client=client, provider=provider)
     if not ran_llm:
         rule_review(reviewer, live)
 
@@ -519,7 +750,11 @@ def main():
                     help="re-scan results from the Scanning Agent: [{id, reproduced, evidence}]")
     ap.add_argument("--out", default="out")
     ap.add_argument("--no-llm", action="store_true", help="skip the LLM and use the rule-based reviewer")
+    ap.add_argument("--provider", choices=list(DEFAULT_MODELS), help="LLM provider (default: whichever API key is set)")
+    ap.add_argument("--model", help="model name (overrides TRIAGE_MODEL and the provider default)")
     a = ap.parse_args()
+    if a.model:
+        os.environ["TRIAGE_MODEL"] = a.model
 
     raw = []
     for path, url in a.sqlmap:
@@ -534,7 +769,7 @@ def main():
         sys.exit("No findings parsed. Check your input files.")
 
     vres = json.load(open(a.verification_results)) if a.verification_results else None
-    res = triage(raw, a.out, use_llm=not a.no_llm, verification_results=vres)
+    res = triage(raw, a.out, use_llm=not a.no_llm, verification_results=vres, provider=a.provider)
     s = res["summary"]
     print(f"{s['raw_findings']} raw -> {s['unique_findings']} unique | FP: {s['false_positives']} | "
           f"needs verification: {s['needs_verification']} | mode: {s['review_mode']}")
