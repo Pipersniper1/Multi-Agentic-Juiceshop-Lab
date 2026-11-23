@@ -1,21 +1,21 @@
 """
 agent.py  --  CYB 331 Track A: the SCANNING AGENT
 =================================================
-An LLM-driven agent that scans a LOCAL OWASP Juice Shop instance for
-SQL injection, XSS, and file-upload vulnerabilities using sqlmap, dalfox,
-and fuxploider.
+A machine learning-powered agent for scanning a LOCAL OWASP Juice Shop instance and reporting on the findings.
+SQL injection, XSS, file upload with sqlmap and dalfox,
+and fuxploider
 
-What makes it "agentic" (per the assignment):
-  The agent is given tools (recon + the three scanners) and a goal. On every
-  step the LLM looks at everything found SO FAR and decides -- in free text we
+What makes it "agentic" (as per the assignment):
+  The agent receives a set of tools (recon and the three scanners) and a goal. On every
+  step, the LLM considers the following and decides -- in free text we
   log -- which tool to run next and against which endpoint. There is NO
-  hardcoded scan order. If sqlmap confirms SQLi on the search endpoint, the
+  hardcoded scan order. On finding SQLi at the search endpoint by sqlmap,the 
   model can reason "search reflects input, so it's also an XSS candidate" and
-  send dalfox there next. That decision-from-prior-output is the requirement.
+  Go there next to send dalfox. The requirement is to make the decision based on prior output.
 
 Outputs (in ./output/):
   agent_log.jsonl  -- machine-readable log of every decision + tool call
-  agent_log.txt    -- human-readable transcript (nice for the demo/report)
+  agent_log.txt    -- human-readable transcript
   findings.json    -- the structured handoff to the TRIAGE AGENT
 
 Usage:
@@ -239,8 +239,9 @@ def _compact(result: dict) -> dict:
     return slim
 
 
-# Standard metadata per vulnerability class - added to every finding so the
-# handoff is useful to the triage/remediation agents (CWE, severity, fix).
+# Standard metadata per vulnerability class 
+# handoff is useful to the triage/remediation agents
+
 VULN_META = {
     "sqli": {
         "title": "SQL Injection",
@@ -309,7 +310,7 @@ def log_event(event: dict):
     event = {"ts": _now(), **event}
     with open(JSONL_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(event) + "\n")
-    # human-readable mirror
+    # human-readable
     with open(TEXT_LOG, "a", encoding="utf-8") as f:
         kind = event.get("type", "event").upper()
         if kind == "DECISION":
@@ -327,9 +328,8 @@ def log_event(event: dict):
             f.write(f"[{kind}] {json.dumps(event)[:300]}\n")
 
 
-# --------------------------------------------------------------------------
+
 # Tool dispatch
-# --------------------------------------------------------------------------
 LOCAL_FN = {
     "recon": tools.recon,
     "run_sqlmap": tools.run_sqlmap,
@@ -358,7 +358,6 @@ def run_agent(target_url: str, max_steps: int):
 
     summary = None
     for step in range(1, max_steps + 1):
-        # Small open-weight models occasionally emit output the API can't parse
         # (Groq "output_parse_failed"). That's transient, so retry the step a few
         # times before giving up the whole run instead of aborting on one glitch.
         msg = None
