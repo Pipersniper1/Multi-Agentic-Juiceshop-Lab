@@ -1,6 +1,4 @@
 """
-orchestrator.py -- CYB 331 Track A: the ORCHESTRATOR
-====================================================
 Runs the three agents in order and records everything in one master log:
 
     1. Scanning Agent    -> Scanning_Agent/output/findings.json
