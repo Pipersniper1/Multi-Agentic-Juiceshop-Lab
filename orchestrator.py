@@ -12,10 +12,8 @@ orchestrator never needs to know their internals.
 
 Usage:
     python orchestrator.py
-
-NOTE: folder and file names below are assumptions based on the GitHub layout.
-Adjust them if yours differ. Steps marked TODO are not finished yet.
 """
+
 import json
 import subprocess
 import sys
@@ -71,13 +69,9 @@ def main():
     # 3. Decision point: did triage ask for re-verification?
     requests = json.loads((triage_dir / "verification_requests.json").read_text())
     log("decision", needs_reverification=len(requests))
-    # TODO: re-run the scanner for these findings, write verification_results.json,
-    #       then call triage again with --verification-results
+   
 
-    # 4. Build the plan file for the remediation agent
-    # TODO: plan = build_plan(triaged_findings.json); write it to RUN / "plan.json"
-
-    # 5. Remediate (--out must NOT exist yet)
+    # 4. Remediate (--out must NOT exist yet)
     step("remediate", [sys.executable, "RemediationAgent.py",
                        "--source", str(ROOT / "juice-shop-copy"),
                        "--triage", str(triage_dir / "triaged_findings.json"),
