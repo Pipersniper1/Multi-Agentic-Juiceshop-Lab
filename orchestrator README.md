@@ -185,7 +185,7 @@ cat output/triage/triage_report.md
 
 ---
 
-## 8. Optional: Remediation Agent
+## 8. Remediation Agent
 
 The Remediation Agent clones a copy of the Juice Shop source, asks the LLM for one exact code replacement, applies it **to the copy**, and runs the security and smoke tests before and after the change. It reports a finding as `resolved` only if the baseline test shows the vulnerability and the patched test passes.
 
