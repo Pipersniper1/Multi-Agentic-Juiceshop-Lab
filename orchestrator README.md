@@ -1,5 +1,3 @@
-# CYB 331 Final Project: Agentic Secure-Code Review (Track A)
-
 A multi-agent pipeline that scans a **local** OWASP Juice Shop instance for **SQL injection**, **cross-site scripting (XSS)** and **unrestricted file upload**, triages the findings, and (optionally) proposes and verifies fixes.
 
 | Agent | Folder | What it does |
