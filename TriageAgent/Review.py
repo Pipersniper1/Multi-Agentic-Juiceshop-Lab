@@ -31,6 +31,15 @@ def llm_model(provider):
     return DEFAULT_MODELS.get(provider or "", "")
 
 
+def groq_base_url():
+    """GROQ_BASE_URL in .env is the OpenAI-compatible URL (.../openai/v1) that llm.py needs.
+    The groq SDK appends /openai/v1 itself, so strip it here or every call 404s."""
+    url = (os.environ.get("GROQ_BASE_URL") or "https://api.groq.com").rstrip("/")
+    if url.endswith("/openai/v1"):
+        url = url[: -len("/openai/v1")]
+    return url
+
+
 MAX_AGENT_TURNS = 12
 MAX_LLM_ADJUST = 2.0  # LLM may move a score at most +/- this much
 
@@ -214,7 +223,7 @@ def llm_review(reviewer: Reviewer, findings: list, log: AgentLog, client=None, p
             if provider == "groq":
                 import importlib
                 groq = importlib.import_module("groq")
-                client = groq.Groq()
+                client = groq.Groq(base_url=groq_base_url())
             else:
                 import importlib
                 anthropic = importlib.import_module("anthropic")
