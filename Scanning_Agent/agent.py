@@ -28,6 +28,7 @@ import sys
 import json
 import time
 import argparse
+import urllib.parse
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
@@ -276,11 +277,30 @@ VULN_META = {
 }
 
 
+def _route(url):
+    """Path (or Angular hash route) of an endpoint, ignoring host and query string."""
+    p = urllib.parse.urlparse(url or "")
+    if p.fragment.startswith("/"):
+        return "#" + p.fragment.split("?")[0].rstrip("/")
+    return p.path.rstrip("/")
+
+
 def _register_finding(findings, fields, step):
     """Enrich with class metadata, dedupe, assign an id, log it. Returns it or None."""
+    # The model sometimes names the tool after the function ("run_xss_probe" for "xss_probe").
+    tool = str(fields.get("tool") or "")
+    if tool.startswith("run_"):
+        fields = {**fields, "tool": tool[len("run_"):]}
     key = (fields.get("vuln_class"), fields.get("endpoint"), fields.get("subtype"))
     if key in {(f["vuln_class"], f["endpoint"], f.get("subtype")) for f in findings}:
         return None
+    # The model also re-records a result the safety net already captured, using the bare app URL
+    # (e.g. "http://localhost:3000") instead of the sink's URL. Same class + same tool + no route
+    # of its own = the same finding, so don't count it twice.
+    if not fields.get("auto_captured") and not _route(fields.get("endpoint")):
+        if any(f["vuln_class"] == fields.get("vuln_class") and f["tool"] == fields.get("tool")
+               for f in findings):
+            return None
     meta = VULN_META.get(fields.get("vuln_class"), {})
     finding = {
         "id": f"F{len(findings)+1:03d}",
@@ -431,6 +451,8 @@ def run_agent(target_url: str, max_steps: int):
                     tool_result = LOCAL_FN[fn](**args)
                 except (PermissionError, TypeError) as e:
                     tool_result = {"ok": False, "error": str(e)}
+                except Exception as e:       # one broken scanner must not kill the whole scan
+                    tool_result = {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
                 log_event({"type": "tool_result", "step": step, "result": tool_result})
 
                 # SAFETY NET: record confirmed vulns even if the LLM forgets to.
