@@ -12,11 +12,14 @@ Checks:
     search_sqli   GET  /rest/products/search?q=   (routes/search.ts)
     login_sqli    POST /rest/user/login           (routes/login.ts)
     upload_type   POST /file-upload               (routes/fileUpload.ts)
+    search_xss    #/search?q= DOM XSS             (frontend/.../search-result.component.ts)
+                  source-level check, no server (see search_xss docstring)
 
 Each run recompiles the server (so the patched .ts file takes effect), starts it
 on a spare local port, sends its requests, and shuts it down.
 """
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -131,12 +134,69 @@ def upload_type(mode):
     return FIXED if r.status_code < 300 else ERROR
 
 
-CHECKS = {"search_sqli": search_sqli, "login_sqli": login_sqli, "upload_type": upload_type}
+SEARCH_COMPONENT = "frontend/src/app/search-result/search-result.component.ts"
+# The DOM XSS: the search term from the URL is passed through bypassSecurityTrustHtml, which
+# switches off Angular's sanitizer before it is rendered with [innerHTML]. These patterns
+# catch the search value (queryParam / searchValue) going into any bypassSecurityTrust* call.
+# The product-description bypass on another line is a different finding and is not checked.
+UNSAFE_SEARCH = [
+    re.compile(r"searchValue\s*=[^\n;]*bypassSecurityTrust"),
+    re.compile(r"bypassSecurityTrust\w*\(\s*queryParam\b"),
+]
+
+TS_SYNTAX_CHECK = r"""
+const ts = require('typescript')
+const file = process.argv[1]
+const out = ts.transpileModule(require('fs').readFileSync(file, 'utf8'), {
+  fileName: file, reportDiagnostics: true,
+  compilerOptions: { target: ts.ScriptTarget.ES2022, experimentalDecorators: true }
+})
+for (const d of out.diagnostics || []) console.log(ts.flattenDiagnosticMessageText(d.messageText, '\n'))
+process.exit((out.diagnostics || []).length ? 1 : 0)
+"""
+
+
+def search_xss(mode):
+    """Source-level check (no server). Rebuilding the Angular frontend for a browser test takes
+    5-10+ minutes and several GB of RAM per run, so this verifies the code path instead:
+      security: the URL search term must no longer reach bypassSecurityTrust*  (Angular's
+                built-in sanitizer then strips <iframe src=javascript:> / onerror handlers)
+      smoke:    the component still parses as TypeScript and still sets searchValue."""
+    try:
+        with open(SEARCH_COMPONENT, encoding="utf-8") as fh:
+            src = fh.read()
+    except OSError as e:
+        print(f"search_xss: cannot read {SEARCH_COMPONENT}: {e}")
+        return ERROR
+    if mode == "security":
+        hits = [ln.strip() for ln in src.splitlines() if any(p.search(ln) for p in UNSAFE_SEARCH)]
+        print("search_xss security (source check, Angular build not run):")
+        for ln in hits:
+            print(f"  unsafe: {ln[:160]}")
+        if hits:
+            return VULNERABLE
+        print("  search term no longer passes through bypassSecurityTrust*")
+        return FIXED
+    if "searchValue" not in src or not re.search(r"this\.searchValue\s*=", src):
+        print("search_xss smoke: component no longer sets searchValue (search term would not display)")
+        return ERROR
+    r = subprocess.run(["node", "-e", TS_SYNTAX_CHECK, SEARCH_COMPONENT], capture_output=True, text=True)
+    print(f"search_xss smoke: TypeScript syntax check -> exit {r.returncode}")
+    if r.stdout.strip() or r.stderr.strip():
+        print((r.stdout + r.stderr)[-2000:])
+    return FIXED if r.returncode == 0 else ERROR
+
+
+CHECKS = {"search_sqli": search_sqli, "login_sqli": login_sqli, "upload_type": upload_type,
+          "search_xss": search_xss}
+NO_SERVER = {"search_xss"}          # source-only checks: skip the build + server start
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] not in CHECKS or sys.argv[2] not in ("security", "smoke"):
         sys.exit(f"usage: checks.py {{{'|'.join(CHECKS)}}} security|smoke")
+    if sys.argv[1] in NO_SERVER:
+        sys.exit(CHECKS[sys.argv[1]](sys.argv[2]))
     server = start_server()
     try:
         code = CHECKS[sys.argv[1]](sys.argv[2])
