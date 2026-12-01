@@ -222,7 +222,7 @@ Findings vary a little between runs because the LLM chooses its own steps.
 | SQL injection (CWE-89) | `GET /rest/products/search?q=` | `xyz')) OR 1=1--` must stop returning every product; a normal search must still work | `resolved` |
 | SQL injection (CWE-89) | `POST /rest/user/login` (email) | `' OR 1=1--` must stop logging in; the admin login must still work | `resolved` |
 | File upload (CWE-434) | `POST /file-upload` | an `.html` upload must be rejected; a PDF upload must still work | `resolved` |
-| DOM XSS (CWE-79) | `/#/search?q=` (Angular frontend) | source-level check (see below) | `resolved` |
+| DOM XSS (CWE-79) | `/#/search?q=` (Angular frontend) | source-level check (see below) | `unresolved` |
 
 ### Remediation statuses
 
