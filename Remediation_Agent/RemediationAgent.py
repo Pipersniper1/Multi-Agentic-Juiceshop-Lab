@@ -98,6 +98,15 @@ SYSTEM = (
 )
 
 
+def groq_base_url():
+    """GROQ_BASE_URL in .env is the OpenAI-compatible URL (.../openai/v1) that llm.py needs.
+    The groq SDK appends /openai/v1 itself, so strip it here or every call 404s."""
+    url = (os.environ.get("GROQ_BASE_URL") or "https://api.groq.com").rstrip("/")
+    if url.endswith("/openai/v1"):
+        url = url[: -len("/openai/v1")]
+    return url
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -375,7 +384,7 @@ def main():
         setattr(args, name, getattr(args, name).resolve())
     if not os.getenv("GROQ_API_KEY"):
         parser.error("Set GROQ_API_KEY in your existing .env file or environment.")
-    run(args, Groq(timeout=90, max_retries=0))   # chat() does the retrying (with longer waits)
+    run(args, Groq(base_url=groq_base_url(), timeout=90, max_retries=0))   # chat() does the retrying (with longer waits)
 
 
 if __name__ == "__main__":
