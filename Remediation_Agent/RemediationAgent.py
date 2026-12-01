@@ -5,10 +5,63 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import time
 from urllib.parse import urlsplit
 
 IN_SCOPE = {"sqli", "xss", "upload"}
+
+# Groq free tier: low tokens-per-minute, and gpt-oss sometimes emits a malformed
+# tool call (HTTP 400 "tool_use_failed"). Both are transient, so retry them here
+# instead of failing the whole finding on the first hiccup.
+MAX_LLM_RETRIES = 6
+MAX_RATE_WAIT = 300          # seconds; longer waits mean the daily quota is spent
+MAX_NUDGES = 2               # times to re-prompt a model that answered without a tool call
+
+
+def _retry_after(error):
+    """Seconds to wait from a 429: Retry-After header, else Groq's 'try again in 1m2.5s'."""
+    headers = getattr(getattr(error, "response", None), "headers", None) or {}
+    try:
+        if headers.get("retry-after"):
+            return float(headers["retry-after"])
+    except (TypeError, ValueError):
+        pass
+    m = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)s", str(error))
+    if m:
+        h, mins, secs = (float(g) if g else 0.0 for g in m.groups())
+        return h * 3600 + mins * 60 + secs + 1.0
+    return None
+
+
+def chat(client, log, **request):
+    """client.chat.completions.create with retries for rate limits and transient errors."""
+    for attempt in range(1, MAX_LLM_RETRIES + 1):
+        try:
+            return client.chat.completions.create(**request)
+        except Exception as error:
+            status = getattr(error, "status_code", None)
+            text = str(error)
+            if status == 429:
+                reason = "rate_limited"
+                wait = _retry_after(error) or min(10 * 2 ** (attempt - 1), 120)
+                if wait > MAX_RATE_WAIT:
+                    log("llm_error", reason="rate_limit_too_long", wait=wait, error=text[:300])
+                    raise
+            elif status == 400 and ("tool_use_failed" in text or "output_parse_failed" in text):
+                reason, wait = "malformed_tool_call", 2
+            elif (status is not None and status >= 500) or type(error).__name__ in (
+                    "APIConnectionError", "APITimeoutError"):
+                reason, wait = "server_or_network", 5 * attempt
+            else:
+                raise
+            if attempt == MAX_LLM_RETRIES:
+                raise
+            log("llm_retry", reason=reason, attempt=attempt, wait=round(wait, 1), error=text[:300])
+            print(f"    [remediation: {reason}; waiting {wait:.0f}s, retry {attempt}/{MAX_LLM_RETRIES - 1}]",
+                  flush=True)
+            time.sleep(wait)
 
 
 def function_tool(name, description, fields):
@@ -69,21 +122,35 @@ def propose(client, model, finding, files, checkout, feedback, log):
         })},
     ]
     seen = {}
+    nudges = 0
 
-    for _ in range(8):
+    for _ in range(10):
         log("tool_call", tool="groq.chat.completions.create", model=model)
-        response = client.chat.completions.create(
+        response = chat(
+            client, log,
             model=model,
             messages=messages,
             tools=TOOLS,
             tool_choice="auto",
             max_completion_tokens=4000,
         )
-        message = response.choices[0].message
+        choice = response.choices[0]
+        message = choice.message
         calls = message.tool_calls or []
-        log("tool_result", tool="groq.chat.completions.create", call_count=len(calls))
+        log("tool_result", tool="groq.chat.completions.create", call_count=len(calls),
+            finish_reason=getattr(choice, "finish_reason", None))
         if not calls:
-            return None
+            # gpt-oss sometimes answers in prose (or runs out of tokens while thinking).
+            # Push it back toward the tools instead of giving up on the finding.
+            nudges += 1
+            if nudges > MAX_NUDGES:
+                return None
+            messages.append({"role": "assistant", "content": message.content or ""})
+            messages.append({"role": "user", "content": (
+                "Use the tools: call read_source on an allowed file if you have not yet, "
+                "then call propose_fix with one exact old block copied from that file."
+            )})
+            continue
 
         messages.append({
             "role": "assistant",
@@ -209,7 +276,10 @@ def run(args, client):
         try:
             edit = propose(client, args.model, finding, files, checkout, feedback, log)
         except Exception as error:
-            log("proposal_error", error_type=type(error).__name__)
+            detail = f"{type(error).__name__}: {error}"[:500]
+            log("proposal_error", error_type=type(error).__name__, error=detail)
+            print(f"    [remediation] LLM proposal failed: {detail}", flush=True)
+            record["error"] = detail
             return "proposal_error"
         if not edit:
             return "no_proposal"
@@ -269,7 +339,18 @@ def run(args, client):
                     break
                 if outcome not in {"patched_security_failed", "patched_smoke_failed"}:
                     break
-                feedback = outcome
+                # Tell the second attempt what went wrong: the patch it tried and the test output.
+                test = "patched-security" if outcome == "patched_security_failed" else "patched-smoke"
+                test_log = args.out / f"{label}-{test}.log"
+                patch_file = args.out / record.get("patch", "")
+                feedback = {
+                    "result": outcome,
+                    "rejected_patch": patch_file.read_text("utf-8", "replace")[:3000]
+                    if record.get("patch") and patch_file.is_file() else "",
+                    "test_output_tail": test_log.read_text("utf-8", "replace")[-1500:]
+                    if test_log.is_file() else "",
+                }
+                time.sleep(10)          # let the Groq per-minute token budget recover
 
         log("finding_complete", id=fid, status=row["status"])
         print(f"{fid} {kind} {row['status']}")
@@ -294,7 +375,7 @@ def main():
         setattr(args, name, getattr(args, name).resolve())
     if not os.getenv("GROQ_API_KEY"):
         parser.error("Set GROQ_API_KEY in your existing .env file or environment.")
-    run(args, Groq(timeout=90))
+    run(args, Groq(timeout=90, max_retries=0))   # chat() does the retrying (with longer waits)
 
 
 if __name__ == "__main__":
