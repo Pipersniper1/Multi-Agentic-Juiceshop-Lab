@@ -100,7 +100,18 @@ REMEDIATION_TARGETS = {
     ("sqli", "/rest/products/search"): ("search_sqli", "routes/search.ts"),
     ("sqli", "/rest/user/login"): ("login_sqli", "routes/login.ts"),
     ("upload", "/file-upload"): ("upload_type", "routes/fileUpload.ts"),
+    # DOM XSS lives in the Angular frontend; keyed by its hash route. Source-level check
+    # (see remediation_tests/checks.py search_xss) because rebuilding Angular is too slow.
+    ("xss", "#/search"): ("search_xss", "frontend/src/app/search-result/search-result.component.ts"),
 }
+
+
+def _route(url: str) -> str:
+    """URL path for API findings, or the Angular hash route (#/search) for SPA findings."""
+    p = urlparse(url or "")
+    if p.fragment.startswith("/"):
+        return "#" + p.fragment.split("?")[0].rstrip("/")
+    return p.path.rstrip("/")
 
 
 def _now():
@@ -243,14 +254,14 @@ def build_plan(triaged_path: str, source: str, plan_path: str, log: AgentLog) ->
     for f in triaged["findings"]:
         if f.get("status") == "false_positive":
             continue
-        path = urlparse(f.get("url", "")).path.rstrip("/")
-        target = REMEDIATION_TARGETS.get((f.get("vuln_class"), path))
+        target = REMEDIATION_TARGETS.get((f.get("vuln_class"), _route(f.get("url", ""))))
         if not target or target[0] in used:      # one patch per vulnerable code path
             continue
         check, src_file = target
         used.add(check)
         plan[f["id"]] = {
-            "setup": ["bash", "-c", copy_deps],
+            # source-only checks need no node_modules copy (saves ~1 GB and a minute per attempt)
+            "setup": ["true"] if check == "search_xss" else ["bash", "-c", copy_deps],
             "smoke": [sys.executable, CHECKS_SCRIPT, check, "smoke"],
             "security": [sys.executable, CHECKS_SCRIPT, check, "security"],
             "files": [src_file],
@@ -384,8 +395,12 @@ def write_final_report(summary: dict, findings_path: str, result: dict, out_root
         skipped = [f"{fid} ({r.get('class')}, {r.get('status')})" for fid, r in rem_by_id.items() if not r.get("attempts")]
         if skipped:
             L += ["Not attempted: " + ", ".join(skipped) + ". Automated fix tests exist for search SQLi, "
-                  "login SQLi and file upload; Juice Shop's XSS lives in the Angular frontend, which needs a "
-                  "browser-based test.", ""]
+                  "login SQLi, file upload and the search-page DOM XSS (one patch per vulnerable code path, "
+                  "so duplicate findings of the same bug are not patched twice).", ""]
+        if any(r.get("class") == "xss" and r.get("attempts") for r in rem_by_id.values()):
+            L += ["_XSS fix verification is source-level: it confirms the URL search term no longer goes "
+                  "through `bypassSecurityTrustHtml` (so Angular's sanitizer applies) and that the component "
+                  "still parses. The Angular frontend is not rebuilt, so the fix is not exercised in a browser._", ""]
 
     # Files
     L += ["## Output files", "",
@@ -480,7 +495,7 @@ def orchestrate(a) -> int:
             plan_path = os.path.join(a.out, "plan.json")
             plan = build_plan(triaged_path, a.source, plan_path, log)
             if not plan:
-                reason = "no live finding matches a remediation test (search SQLi, login SQLi, file upload)"
+                reason = "no live finding matches a remediation test (search SQLi, login SQLi, file upload, search XSS)"
             else:
                 print(f"[remediation] plan written for {len(plan)} finding(s) -> {plan_path}")
         if reason:
